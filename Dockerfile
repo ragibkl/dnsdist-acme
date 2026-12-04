@@ -1,6 +1,6 @@
 ## builder
 # Keep the Rust version in step with .tool-versions (CI checks they match).
-FROM rust:1.100.0-alpine3.24 AS builder
+FROM rust:1.100.1-alpine3.24 AS builder
 
 WORKDIR /code/dnsdist-acme
 
