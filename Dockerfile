@@ -20,7 +20,7 @@ RUN cargo build --release
 
 
 ## runtime
-FROM alpine:3.24 AS runtime
+FROM alpine:3.25 AS runtime
 
 WORKDIR /dnsdist-acme
 
