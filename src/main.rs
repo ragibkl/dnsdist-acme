@@ -242,7 +242,10 @@ async fn main() -> anyhow::Result<()> {
 
         // The Rust HTTPS server takes the ACME resolver directly, so it always
         // serves the current certificate. There is no reload path to forget.
-        let server_config = rustls::ServerConfig::builder()
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("default protocol versions")
             .with_no_client_auth()
             .with_cert_resolver(acme.resolver.clone());
         let config_axum = RustlsConfig::from_config(Arc::new(server_config));

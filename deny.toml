@@ -5,7 +5,7 @@
 [advisories]
 ignore = [
     # chrono is unmaintained (chronotope/chrono#1768). Our own code uses jiff;
-    # chrono only remains through rustls-acme 0.15.4 (latest), for certificate
+    # chrono only remains through rustls-acme 0.16.0 (latest), for certificate
     # validity times. Remove once rustls-acme drops it.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained, no fix; only via rustls-acme, our code uses jiff" },
 ]
