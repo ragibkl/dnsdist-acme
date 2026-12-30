@@ -1,18 +1,22 @@
 use std::future::IntoFuture;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use aws_lc_rs::digest::{Context, SHA256};
 use axum::Router;
+use base64::prelude::*;
 use futures::StreamExt;
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls_acme::caches::DirCache;
-use rustls_acme::{AccountCache, AcmeConfig, CertCache, ResolvesServerCertAcme, UseChallenge};
+use rustls_acme::{
+    AccountCache, AcmeConfig, CertCache, CertType, KeyType, ResolvesServerCertAcme, UseChallenge,
+};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -113,6 +117,8 @@ fn split_pem(pem: &[u8]) -> anyhow::Result<(String, String)> {
 /// that reuses a cached certificate, which is most restarts.
 pub struct DnsdistCertCache {
     inner: DirCache<PathBuf>,
+    /// Where `inner` keeps its files.
+    cache_dir: PathBuf,
     certs_dir: PathBuf,
     /// dnsdist is spawned after the first certificate exists, so there is
     /// nothing to reload until main flips this.
@@ -123,6 +129,36 @@ pub struct DnsdistCertCache {
     console_key: ConsoleKey,
     /// Signals main that a certificate is on disk and dnsdist can start.
     ready_tx: watch::Sender<bool>,
+}
+
+/// Reads the certificate rustls-acme 0.15 saved.
+///
+/// 0.16 looks under a new file name. Without this, the first start after the
+/// upgrade would order a new certificate although a valid one is there, and
+/// dnsdist waits for it: about 20 s without DNS. The next renewal is stored
+/// under the new name, so this can go once every node has renewed (after March
+/// 2027).
+async fn load_legacy_cert(
+    cache_dir: &Path,
+    domains: &[String],
+    directory_url: &str,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let mut ctx = Context::new(&SHA256);
+    for domain in domains {
+        ctx.update(domain.as_bytes());
+        ctx.update(&[0]);
+    }
+    ctx.update(directory_url.as_bytes());
+    let hash = BASE64_URL_SAFE_NO_PAD.encode(ctx.finish());
+
+    match tokio::fs::read(cache_dir.join(format!("cached_cert_{hash}"))).await {
+        Ok(pem) => {
+            tracing::info!("acme: using the certificate saved by an older version");
+            Ok(Some(pem))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 impl DnsdistCertCache {
@@ -178,8 +214,15 @@ impl CertCache for DnsdistCertCache {
         &self,
         domains: &[String],
         directory_url: &str,
+        cert_type: &CertType,
     ) -> Result<Option<Vec<u8>>, Self::EC> {
-        let cached = self.inner.load_cert(domains, directory_url).await?;
+        let mut cached = self
+            .inner
+            .load_cert(domains, directory_url, cert_type)
+            .await?;
+        if cached.is_none() {
+            cached = load_legacy_cert(&self.cache_dir, domains, directory_url).await?;
+        }
         if let Some(pem) = &cached {
             self.publish(pem, "cached").await;
         }
@@ -190,9 +233,12 @@ impl CertCache for DnsdistCertCache {
         &self,
         domains: &[String],
         directory_url: &str,
+        cert_type: &CertType,
         cert: &[u8],
     ) -> Result<(), Self::EC> {
-        self.inner.store_cert(domains, directory_url, cert).await?;
+        self.inner
+            .store_cert(domains, directory_url, cert_type, cert)
+            .await?;
         self.publish(cert, "new").await;
         Ok(())
     }
@@ -260,7 +306,8 @@ pub fn setup_acme(
     let dnsdist_running = Arc::new(AtomicBool::new(false));
 
     let cache = DnsdistCertCache {
-        inner: DirCache::new(acme_cache_dir),
+        inner: DirCache::new(acme_cache_dir.clone()),
+        cache_dir: acme_cache_dir,
         certs_dir,
         dnsdist_running: dnsdist_running.clone(),
         reload_args: (tls_enabled, backend, port),
@@ -288,6 +335,9 @@ pub fn setup_acme(
     let mut config = base
         .contact_push(format!("mailto:{email}"))
         .cache(cache)
+        // The library's default became P-384 in 0.16; P-256 is what we always
+        // served, and its handshakes are cheaper.
+        .certs([CertType::new(KeyType::EcdsaP256)])
         .challenge_type(UseChallenge::Http01);
 
     config = match acme_url {
@@ -402,7 +452,25 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio_util::sync::CancellationToken;
 
-    use super::{serve_challenges, split_pem};
+    use super::{load_legacy_cert, serve_challenges, split_pem};
+
+    /// The file name is what rustls-acme 0.15.4 wrote for these domains.
+    #[tokio::test]
+    async fn finds_the_certificate_saved_by_rustls_acme_0_15() {
+        let dir = std::env::temp_dir().join(format!("legacy-cert-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = "cached_cert_n_NA2rdApo7kJZerwicVpVde8mnxChUfNLVJij_znMg";
+        std::fs::write(dir.join(file), b"pem").unwrap();
+        let url = "https://acme-v02.api.letsencrypt.org/directory";
+        let both = ["a.example.com".to_string(), "b.example.com".to_string()];
+
+        let found = load_legacy_cert(&dir, &both, url).await.unwrap();
+        let other = load_legacy_cert(&dir, &both[..1], url).await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(found.as_deref(), Some(b"pem".as_slice()));
+        assert_eq!(other, None);
+    }
 
     /// Port 80 is public, so at shutdown there may be a client that sent half a
     /// request and went quiet. The server must still stop well inside Docker's
